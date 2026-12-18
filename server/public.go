@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1814,24 +1815,46 @@ func getClientIP(r *http.Request) string {
 	return ip
 }
 
-// timeoutResponseWriter wraps http.ResponseWriter to track if headers have been written
-type timeoutResponseWriter struct {
-	http.ResponseWriter
-	headerWritten bool
+// bufferedResponseWriter is an http.ResponseWriter that keeps the response in memory.
+// A handler running in its own goroutine can outlive the request it serves, so it must not
+// touch the real ResponseWriter, not even its Header map, which is not safe for concurrent use.
+type bufferedResponseWriter struct {
+	header     http.Header
+	statusCode int
+	body       bytes.Buffer
 }
 
-func (w *timeoutResponseWriter) WriteHeader(statusCode int) {
-	if !w.headerWritten {
-		w.headerWritten = true
-		w.ResponseWriter.WriteHeader(statusCode)
+func newBufferedResponseWriter() *bufferedResponseWriter {
+	return &bufferedResponseWriter{header: make(http.Header)}
+}
+
+func (w *bufferedResponseWriter) Header() http.Header {
+	return w.header
+}
+
+func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
+	if w.statusCode == 0 {
+		w.statusCode = statusCode
 	}
 }
 
-func (w *timeoutResponseWriter) Write(data []byte) (int, error) {
-	if !w.headerWritten {
-		w.headerWritten = true
+func (w *bufferedResponseWriter) Write(data []byte) (int, error) {
+	w.WriteHeader(http.StatusOK)
+	return w.body.Write(data)
+}
+
+// copyTo sends the buffered response to dst. It must be called only after the handler has finished.
+func (w *bufferedResponseWriter) copyTo(dst http.ResponseWriter) {
+	for k, v := range w.header {
+		dst.Header()[k] = v
 	}
-	return w.ResponseWriter.Write(data)
+	if w.statusCode == 0 {
+		return
+	}
+	dst.WriteHeader(w.statusCode)
+	if _, err := dst.Write(w.body.Bytes()); err != nil {
+		glog.Warning("buffered response write error: ", err)
+	}
 }
 
 // htmlTemplateHandlerWithTimeout wraps htmlTemplateHandler with request timeout for slow operations
@@ -1844,43 +1867,38 @@ func (s *PublicServer) htmlTemplateHandlerWithTimeout(handler func(w http.Respon
 		// Replace request context with timeout context
 		r = r.WithContext(ctx)
 
-		// Wrap response writer to track header writes
-		wrappedW := &timeoutResponseWriter{ResponseWriter: w, headerWritten: false}
-
 		// Channel to capture the result
 		type result struct {
-			tpl  tpl
-			data *TemplateData
-			err  error
+			tpl      tpl
+			data     *TemplateData
+			err      error
+			response *bufferedResponseWriter
 		}
 
 		resultChan := make(chan result, 1)
 
-		// Run the handler in a goroutine
+		// Run the handler in a goroutine. It keeps running after a timeout or a client disconnect,
+		// therefore it writes to its own buffer and never to w
 		go func() {
 			defer func() {
 				if panicValue := recover(); panicValue != nil {
-					resultChan <- result{errorInternalTpl, s.newTemplateDataWithError(&api.APIError{Text: fmt.Sprintf("Handler panicked: %v", panicValue)}, r), nil}
+					resultChan <- result{errorInternalTpl, s.newTemplateDataWithError(&api.APIError{Text: fmt.Sprintf("Handler panicked: %v", panicValue)}, r), nil, nil}
 				}
 			}()
 
-			tpl, data, err := handler(wrappedW, r)
-			resultChan <- result{tpl, data, err}
+			response := newBufferedResponseWriter()
+			tpl, data, err := handler(response, r)
+			resultChan <- result{tpl, data, err, response}
 		}()
 
 		// Wait for either completion or timeout
 		select {
 		case res := <-resultChan:
+			if res.response != nil {
+				res.response.copyTo(w)
+			}
 			return res.tpl, res.data, res.err
 		case <-ctx.Done():
-			// Check if headers were already written by redirect or other response
-			if wrappedW.headerWritten {
-				// Headers already written, can't send timeout error template
-				// Return noTpl to prevent further template processing
-				glog.Warningf("HTML request timeout after %v for %s %s from %s (response already started)", s.requestTimeout, r.Method, r.URL.Path, getClientIP(r))
-				return noTpl, nil, nil
-			}
-
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				glog.Warningf("HTML request timeout after %v for %s %s from %s", s.requestTimeout, r.Method, r.URL.Path, getClientIP(r))
 				return errorTpl, s.newTemplateDataWithError(&api.APIError{Text: "Request timeout - operation took too long", Public: true}, r), nil
